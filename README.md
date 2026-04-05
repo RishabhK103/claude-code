@@ -440,4 +440,4 @@ Contributions to documentation, the MCP server, and exploration tooling are welc
 
 ## Disclaimer
 
-This repository contains source code from Anthropic's Claude Code, made publicly available on **2026-03-31**. All original source code is the property of [Anthropic](https://www.anthropic.com). Contact [nichxbt](https://www.x.com/nichxbt) for any questions or comments.
+This repository archives source code that was leaked from Anthropic's npm registry on **2026-03-31**. All original source code is the property of [Anthropic](https://www.anthropic.com). Contact [nichxbt](https://www.x.com/nichxbt) for any comments.
