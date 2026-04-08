@@ -2,236 +2,362 @@ import { NextResponse } from "next/server";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
+import {
+  buildModuleEdges,
+  extractImportSpecifiers,
+} from "@/lib/architecture/imports";
+import { findCycleEdges } from "@/lib/architecture/cycles";
+import { findSectionForModule, parseDocsSections } from "@/lib/architecture/docs";
+import { fallbackDescription, layerForModule } from "@/lib/architecture/layers";
+import type {
+  ArchitecturePayload,
+  CoreFile,
+  ModuleInfo,
+  SubmoduleInfo,
+} from "@/lib/architecture/types";
+
 // Allow Next.js to cache the response between requests; the in-memory cache
 // below provides per-process protection during the same revalidation window.
 export const revalidate = 3600;
 
-interface ModuleInfo {
-  name: string;
-  path: string;
-  description: string;
-  layer: "core" | "tools" | "services" | "ui" | "commands" | "infra" | "data" | "entry";
-  fileCount: number;
+const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
+const SKIP_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  ".cache",
+]);
+const MAX_CHILDREN = 24;
+const MAX_KEY_FILES = 10;
+const MAX_SUB_KEY_FILES = 8;
+
+interface SourceFile {
+  absPath: string;
+  /** Top-level src/ module the file belongs to, or null for src/<file>. */
+  module: string | null;
   lineCount: number;
-  children: ModuleInfo[];
-  keyFiles: string[];
-  dependencies: string[];
+  imports: string[];
 }
 
-interface ArchitecturePayload {
-  modules: ModuleInfo[];
-  coreFiles: { name: string; lines: number }[];
-  totalFiles: number;
-  totalLines: number;
-}
-
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx"]);
-
-const MODULE_DEFINITIONS: ReadonlyArray<{
-  name: string;
-  description: string;
-  layer: ModuleInfo["layer"];
-  deps: string[];
-}> = [
-  { name: "entrypoints", description: "CLI, SDK & MCP server entry points and initialization", layer: "entry", deps: ["services", "tools", "commands", "components"] },
-  { name: "tools", description: "44 agent tool implementations (Bash, File I/O, Search, MCP, Tasks)", layer: "tools", deps: ["services", "utils"] },
-  { name: "commands", description: "50+ slash commands (/commit, /review, /config, etc.)", layer: "commands", deps: ["services", "tools", "utils"] },
-  { name: "components", description: "140+ Ink/React terminal UI components", layer: "ui", deps: ["hooks", "state", "services"] },
-  { name: "services", description: "API adapters, auth, MCP, LSP, analytics, audit, plugins", layer: "services", deps: ["utils"] },
-  { name: "hooks", description: "React hooks for permissions, keybindings, commands, settings", layer: "ui", deps: ["state", "services"] },
-  { name: "state", description: "React context + custom AppState store", layer: "data", deps: ["utils"] },
-  { name: "utils", description: "Shell, file ops, permissions, config, git, model selection, telemetry", layer: "infra", deps: [] },
-  { name: "screens", description: "Full-screen UIs (Doctor, REPL, Resume, Compact)", layer: "ui", deps: ["components", "hooks", "state"] },
-  { name: "skills", description: "Bundled skills + skill loader system", layer: "tools", deps: ["services", "utils"] },
-  { name: "plugins", description: "Plugin marketplace & loader system", layer: "services", deps: ["utils"] },
-  { name: "coordinator", description: "Multi-agent coordination & supervisor logic", layer: "core", deps: ["services", "tools", "utils"] },
-  { name: "tasks", description: "Task management (shell tasks, agent tasks, teammates)", layer: "core", deps: ["services", "utils"] },
-  { name: "context", description: "React context providers (notifications, stats, FPS)", layer: "data", deps: [] },
-  { name: "memdir", description: "Persistent memory system (CLAUDE.md, user/project memory)", layer: "data", deps: ["utils"] },
-  { name: "keybindings", description: "Vim mode & keybinding configuration", layer: "ui", deps: ["utils"] },
-  { name: "types", description: "TypeScript type definitions", layer: "infra", deps: [] },
-  { name: "migrations", description: "Config migrations between versions", layer: "infra", deps: ["utils"] },
-  { name: "query", description: "Query pipeline & processing", layer: "core", deps: ["services", "tools"] },
-  { name: "server", description: "Server/daemon mode with database layer", layer: "services", deps: ["utils"] },
-  { name: "bridge", description: "Bidirectional IDE communication layer (VS Code, JetBrains)", layer: "services", deps: ["utils"] },
-  { name: "outputStyles", description: "Output formatting & theming", layer: "ui", deps: ["utils"] },
-  { name: "remote", description: "Remote session handling", layer: "services", deps: ["utils"] },
-];
-
-const TOP_LEVEL_CORE_FILES = [
-  "main.tsx",
-  "QueryEngine.ts",
-  "Tool.ts",
-  "tools.ts",
-  "commands.ts",
-  "context.ts",
-  "constants.ts",
-];
-
-interface ScanResult {
-  fileCount: number;
-  lineCount: number;
-}
-
-async function countLines(filePath: string): Promise<number> {
-  try {
-    const content = await fs.readFile(filePath, "utf-8");
-    if (content.length === 0) return 0;
-    // Count newlines by scanning the buffer once instead of allocating a split array.
-    let lines = 1;
-    for (let i = 0; i < content.length; i++) {
-      if (content.charCodeAt(i) === 10) lines++;
-    }
-    return lines;
-  } catch {
-    return 0;
+function countLines(content: string): number {
+  if (content.length === 0) return 0;
+  let lines = 1;
+  for (let i = 0; i < content.length; i++) {
+    if (content.charCodeAt(i) === 10) lines++;
   }
+  return lines;
 }
 
-async function scanDirectoryRecursive(dirPath: string): Promise<ScanResult> {
-  let fileCount = 0;
-  let lineCount = 0;
-
-  let entries: Awaited<ReturnType<typeof fs.readdir>>;
+async function listDirectoryEntries(dirPath: string) {
   try {
-    entries = await fs.readdir(dirPath, { withFileTypes: true });
+    return await fs.readdir(dirPath, { withFileTypes: true });
   } catch {
-    return { fileCount, lineCount };
+    return [];
   }
-
-  await Promise.all(
-    entries.map(async (entry) => {
-      if (entry.name.startsWith(".") || entry.name === "node_modules") return;
-      const fullPath = path.join(dirPath, entry.name);
-      if (entry.isDirectory()) {
-        const sub = await scanDirectoryRecursive(fullPath);
-        fileCount += sub.fileCount;
-        lineCount += sub.lineCount;
-      } else if (entry.isFile() && SOURCE_EXTENSIONS.has(path.extname(entry.name))) {
-        fileCount++;
-        lineCount += await countLines(fullPath);
-      }
-    }),
-  );
-
-  return { fileCount, lineCount };
 }
 
 async function listTopLevelSourceFiles(dirPath: string): Promise<string[]> {
-  try {
-    const entries = await fs.readdir(dirPath, { withFileTypes: true });
-    return entries
-      .filter((e) => e.isFile() && SOURCE_EXTENSIONS.has(path.extname(e.name)))
-      .map((e) => e.name)
-      .sort();
-  } catch {
-    return [];
-  }
+  const entries = await listDirectoryEntries(dirPath);
+  return entries
+    .filter((e) => e.isFile() && SOURCE_EXTENSIONS.has(path.extname(e.name)))
+    .map((e) => e.name)
+    .sort();
 }
 
-async function listSubmodules(dirPath: string): Promise<string[]> {
-  try {
-    const entries = await fs.readdir(dirPath, { withFileTypes: true });
-    return entries
-      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
-      .map((e) => e.name)
-      .sort();
-  } catch {
-    return [];
-  }
+function relativeToRepo(repoRoot: string, dirPath: string, files: ReadonlyArray<string>): string[] {
+  const dirRel = path.relative(repoRoot, dirPath);
+  return files.map((f) => (dirRel ? `${dirRel}/${f}` : f));
 }
 
-async function buildModuleInfo(
-  def: (typeof MODULE_DEFINITIONS)[number],
+async function listSubdirectories(dirPath: string): Promise<string[]> {
+  const entries = await listDirectoryEntries(dirPath);
+  return entries
+    .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !SKIP_DIRS.has(e.name))
+    .map((e) => e.name)
+    .sort();
+}
+
+/**
+ * Walk the entire src/ tree once, reading every source file and recording
+ * its line count and import specifiers. Returns a flat list so subsequent
+ * passes (per-module tally, edge graph, etc.) never have to revisit disk.
+ */
+async function collectSourceFiles(
   srcDir: string,
-): Promise<ModuleInfo> {
-  const dirPath = path.join(srcDir, def.name);
-  const [stats, subDirs, topLevelFiles] = await Promise.all([
-    scanDirectoryRecursive(dirPath),
-    listSubmodules(dirPath),
-    listTopLevelSourceFiles(dirPath),
-  ]);
+  moduleNames: ReadonlySet<string>,
+): Promise<SourceFile[]> {
+  const out: SourceFile[] = [];
 
-  const children: ModuleInfo[] = await Promise.all(
-    subDirs.slice(0, 20).map(async (sub) => {
-      const subPath = path.join(dirPath, sub);
-      const [subStats, subTopFiles] = await Promise.all([
-        scanDirectoryRecursive(subPath),
-        listTopLevelSourceFiles(subPath),
-      ]);
+  async function walk(dirPath: string, currentModule: string | null): Promise<void> {
+    const entries = await listDirectoryEntries(dirPath);
+    await Promise.all(
+      entries.map(async (entry) => {
+        if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) return;
+        const fullPath = path.join(dirPath, entry.name);
+
+        if (entry.isDirectory()) {
+          // The first directory level under srcDir IS the module; once
+          // assigned, the value sticks for everything beneath.
+          const nextModule =
+            currentModule ?? (moduleNames.has(entry.name) ? entry.name : null);
+          await walk(fullPath, nextModule);
+          return;
+        }
+
+        if (!entry.isFile()) return;
+        if (!SOURCE_EXTENSIONS.has(path.extname(entry.name))) return;
+
+        let content: string;
+        try {
+          content = await fs.readFile(fullPath, "utf-8");
+        } catch {
+          return;
+        }
+
+        out.push({
+          absPath: fullPath,
+          module: currentModule,
+          lineCount: countLines(content),
+          imports: extractImportSpecifiers(content),
+        });
+      }),
+    );
+  }
+
+  await walk(srcDir, null);
+  return out;
+}
+
+function buildSubmodulesFromFiles(
+  moduleDir: string,
+  moduleName: string,
+  repoRoot: string,
+  files: ReadonlyArray<SourceFile>,
+  subDirs: ReadonlyArray<string>,
+  topFilesBySubmodule: ReadonlyMap<string, string[]>,
+): SubmoduleInfo[] {
+  const sep = path.sep;
+  const moduleDirWithSep = moduleDir.endsWith(sep) ? moduleDir : moduleDir + sep;
+
+  const stats = new Map<string, { fileCount: number; lineCount: number }>();
+  for (const file of files) {
+    if (file.module !== moduleName) continue;
+    if (!file.absPath.startsWith(moduleDirWithSep)) continue;
+    const relative = file.absPath.slice(moduleDirWithSep.length);
+    const segments = relative.split(sep);
+    if (segments.length < 2) continue; // top-level file of the module, not a submodule
+    const sub = segments[0];
+    if (!subDirs.includes(sub)) continue;
+    const acc = stats.get(sub) ?? { fileCount: 0, lineCount: 0 };
+    acc.fileCount++;
+    acc.lineCount += file.lineCount;
+    stats.set(sub, acc);
+  }
+
+  return subDirs
+    .slice(0, MAX_CHILDREN)
+    .map((sub): SubmoduleInfo => {
+      const acc = stats.get(sub) ?? { fileCount: 0, lineCount: 0 };
+      const subPath = path.join(moduleDir, sub);
+      const subTopFiles = (topFilesBySubmodule.get(sub) ?? []).slice(0, MAX_SUB_KEY_FILES);
       return {
         name: sub,
-        path: `${def.name}/${sub}`,
-        description: "",
-        layer: def.layer,
-        fileCount: subStats.fileCount,
-        lineCount: subStats.lineCount,
-        children: [],
-        keyFiles: subTopFiles.slice(0, 8),
-        dependencies: [],
-      } satisfies ModuleInfo;
-    }),
-  );
-
-  return {
-    name: def.name,
-    path: def.name,
-    description: def.description,
-    layer: def.layer,
-    fileCount: stats.fileCount,
-    lineCount: stats.lineCount,
-    children,
-    keyFiles: topLevelFiles.slice(0, 10),
-    dependencies: def.deps,
-  };
+        path: `${moduleName}/${sub}`,
+        fileCount: acc.fileCount,
+        lineCount: acc.lineCount,
+        keyFiles: relativeToRepo(repoRoot, subPath, subTopFiles),
+      };
+    })
+    .sort((a, b) => b.lineCount - a.lineCount);
 }
 
-async function resolveSrcDir(): Promise<string> {
-  const candidates = [
+async function loadDocsSections(repoRoot: string) {
+  const docFiles = ["docs/architecture.md", "docs/subsystems.md", "docs/tools.md"];
+  const sections = [];
+  for (const rel of docFiles) {
+    try {
+      const content = await fs.readFile(path.join(repoRoot, rel), "utf-8");
+      sections.push(...parseDocsSections(content));
+    } catch {
+      // doc file may not exist
+    }
+  }
+  return sections;
+}
+
+async function resolveSrcDir(): Promise<{ srcDir: string; repoRoot: string }> {
+  const overrides = [
     process.env.CLAUDE_CODE_SRC_DIR,
     path.resolve(process.cwd(), "../src"),
     path.resolve(process.cwd(), "src"),
     path.resolve(process.cwd(), "../../src"),
   ].filter((v): v is string => Boolean(v));
 
-  for (const candidate of candidates) {
+  for (const candidate of overrides) {
     try {
       const stat = await fs.stat(candidate);
-      if (stat.isDirectory()) return candidate;
+      if (stat.isDirectory()) {
+        return { srcDir: candidate, repoRoot: path.resolve(candidate, "..") };
+      }
     } catch {
-      // try next candidate
+      /* try next */
     }
   }
-  // Fall back to the original behavior so the failure mode is recognizable.
-  return path.resolve(process.cwd(), "../src");
+  const fallback = path.resolve(process.cwd(), "../src");
+  return { srcDir: fallback, repoRoot: path.resolve(fallback, "..") };
+}
+
+function firstParagraph(markdown: string): string {
+  const trimmed = markdown.trim();
+  if (!trimmed) return "";
+  const para = trimmed.split(/\n{2,}/, 1)[0];
+  return para
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_`>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 async function buildPayload(): Promise<ArchitecturePayload> {
-  const srcDir = await resolveSrcDir();
+  const { srcDir, repoRoot } = await resolveSrcDir();
 
-  const [modules, coreFilesEntries, totalStats] = await Promise.all([
-    Promise.all(MODULE_DEFINITIONS.map((def) => buildModuleInfo(def, srcDir))),
-    Promise.all(
-      TOP_LEVEL_CORE_FILES.map(async (name) => {
+  // 1. Discover top-level modules.
+  const moduleDirEntries = await listSubdirectories(srcDir);
+  const moduleNames = new Set(moduleDirEntries);
+
+  // 2. Single full walk: line counts + imports per file.
+  const sourceFiles = await collectSourceFiles(srcDir, moduleNames);
+
+  // 3. Cross-module import graph.
+  const edgeMap = buildModuleEdges(
+    sourceFiles.map((f) => ({ absPath: f.absPath, imports: f.imports })),
+    srcDir,
+    moduleNames,
+  );
+
+  // 4. Reverse-dependency map.
+  const reverseEdges = new Map<string, Set<string>>();
+  for (const [from, inner] of edgeMap) {
+    for (const to of inner.keys()) {
+      let set = reverseEdges.get(to);
+      if (!set) {
+        set = new Set();
+        reverseEdges.set(to, set);
+      }
+      set.add(from);
+    }
+  }
+
+  // 5. Cycle detection.
+  const cycles = findCycleEdges(edgeMap);
+  const cycleNodes = new Set<string>();
+  for (const edge of cycles) {
+    cycleNodes.add(edge.from);
+    cycleNodes.add(edge.to);
+  }
+
+  // 6. Per-module file/line tally from the already-walked file list.
+  const perModule = new Map<string, { fileCount: number; lineCount: number }>();
+  for (const file of sourceFiles) {
+    if (!file.module) continue;
+    const acc = perModule.get(file.module) ?? { fileCount: 0, lineCount: 0 };
+    acc.fileCount++;
+    acc.lineCount += file.lineCount;
+    perModule.set(file.module, acc);
+  }
+
+  // 7. Docs sections.
+  const docsSections = await loadDocsSections(repoRoot);
+
+  // 8. Per-module info (top-level files + submodules need fresh dir reads).
+  const modules: ModuleInfo[] = await Promise.all(
+    moduleDirEntries.map(async (name): Promise<ModuleInfo> => {
+      const dirPath = path.join(srcDir, name);
+      const stats = perModule.get(name) ?? { fileCount: 0, lineCount: 0 };
+      const [topLevelFiles, subDirs] = await Promise.all([
+        listTopLevelSourceFiles(dirPath),
+        listSubdirectories(dirPath),
+      ]);
+
+      // Top-level files of each submodule (one shallow readdir per sub).
+      const topFilesBySubmodule = new Map<string, string[]>();
+      await Promise.all(
+        subDirs.slice(0, MAX_CHILDREN).map(async (sub) => {
+          const subPath = path.join(dirPath, sub);
+          topFilesBySubmodule.set(sub, await listTopLevelSourceFiles(subPath));
+        }),
+      );
+
+      const children = buildSubmodulesFromFiles(
+        dirPath,
+        name,
+        repoRoot,
+        sourceFiles,
+        subDirs,
+        topFilesBySubmodule,
+      );
+
+      const dependencies = Array.from(edgeMap.get(name)?.keys() ?? []).sort();
+      const dependedBy = Array.from(reverseEdges.get(name) ?? []).sort();
+      const outgoing = Array.from(edgeMap.get(name)?.values() ?? []).reduce(
+        (sum, n) => sum + n,
+        0,
+      );
+
+      const docsSection = findSectionForModule(name, docsSections);
+      const description =
+        (docsSection && firstParagraph(docsSection.body)) || fallbackDescription(name);
+
+      return {
+        name,
+        path: name,
+        description,
+        docsMarkdown: docsSection?.body ?? null,
+        layer: layerForModule(name),
+        fileCount: stats.fileCount,
+        lineCount: stats.lineCount,
+        children,
+        keyFiles: relativeToRepo(repoRoot, dirPath, topLevelFiles.slice(0, MAX_KEY_FILES)),
+        dependencies,
+        dependedBy,
+        outgoingImportCount: outgoing,
+        inCycle: cycleNodes.has(name),
+      };
+    }),
+  );
+
+  // 9. Dynamic core files: every top-level src/*.ts(x) sorted by size.
+  const topLevelSrcFiles = await listTopLevelSourceFiles(srcDir);
+  const srcRelToRepo = path.relative(repoRoot, srcDir) || "src";
+  const coreFiles: CoreFile[] = (
+    await Promise.all(
+      topLevelSrcFiles.map(async (name) => {
         const filePath = path.join(srcDir, name);
         try {
-          await fs.access(filePath);
-          return { name, lines: await countLines(filePath) };
+          const content = await fs.readFile(filePath, "utf-8");
+          return {
+            name,
+            path: `${srcRelToRepo}/${name}`,
+            lines: countLines(content),
+          };
         } catch {
           return null;
         }
       }),
-    ),
-    scanDirectoryRecursive(srcDir),
-  ]);
+    )
+  )
+    .filter((f): f is CoreFile => f !== null)
+    .sort((a, b) => b.lines - a.lines);
 
   return {
     modules: modules.filter((m) => m.fileCount > 0),
-    coreFiles: coreFilesEntries.filter(
-      (f): f is { name: string; lines: number } => f !== null,
-    ),
-    totalFiles: totalStats.fileCount,
-    totalLines: totalStats.lineCount,
+    coreFiles,
+    totalFiles: sourceFiles.length,
+    totalLines: sourceFiles.reduce((sum, f) => sum + f.lineCount, 0),
+    cycles,
+    generatedAt: new Date().toISOString(),
   };
 }
 
@@ -244,8 +370,6 @@ export async function GET() {
   if (cache && cache.expiresAt > now) {
     return NextResponse.json(cache.payload);
   }
-  // Coalesce concurrent rebuilds so a burst of requests doesn't fan out into
-  // multiple full filesystem walks.
   if (!inflight) {
     inflight = buildPayload().finally(() => {
       inflight = null;
@@ -257,7 +381,9 @@ export async function GET() {
     return NextResponse.json(payload);
   } catch (error) {
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to scan source tree" },
+      {
+        error: error instanceof Error ? error.message : "Failed to scan source tree",
+      },
       { status: 500 },
     );
   }

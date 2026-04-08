@@ -117,6 +117,15 @@ function formatNumber(n: number): string {
   return String(n);
 }
 
+/**
+ * `keyFiles` entries are repo-relative paths (e.g. "src/services/vcr.ts").
+ * Render the basename but keep the full path in the tooltip.
+ */
+function basename(filePath: string): string {
+  const idx = filePath.lastIndexOf("/");
+  return idx === -1 ? filePath : filePath.slice(idx + 1);
+}
+
 function ModuleCard({
   module,
   isSelected,
@@ -308,10 +317,11 @@ function DetailPanel({
                       {child.keyFiles.map((file) => (
                         <div
                           key={file}
+                          title={file}
                           className="flex items-center gap-2 rounded px-2 py-1 text-xs"
                         >
                           <FileCode2 className="h-3 w-3 text-surface-600" />
-                          <span className="font-mono text-surface-400">{file}</span>
+                          <span className="font-mono text-surface-400">{basename(file)}</span>
                         </div>
                       ))}
                     </div>
@@ -332,10 +342,11 @@ function DetailPanel({
             {module.keyFiles.map((file) => (
               <div
                 key={file}
+                title={file}
                 className="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs bg-surface-900/30"
               >
                 <FileCode2 className="h-3 w-3 text-surface-600 flex-shrink-0" />
-                <span className="font-mono text-surface-400 truncate">{file}</span>
+                <span className="font-mono text-surface-400 truncate">{basename(file)}</span>
               </div>
             ))}
           </div>
